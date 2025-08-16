@@ -1,0 +1,884 @@
+<html lang="fr"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Course 3D Mobile - VS IA</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            font-family: 'Arial', sans-serif;
+            overflow: hidden;
+            touch-action: none;
+        }
+        
+        #gameContainer {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+        
+        #menu {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0, 0, 0, 0.8);
+            padding: 40px;
+            border-radius: 20px;
+            text-align: center;
+            color: white;
+            backdrop-filter: blur(10px);
+            border: 2px solid rgba(255, 255, 255, 0.1);
+            z-index: 1000;
+        }
+        
+        #menu h1 {
+            color: #ff6b6b;
+            font-size: 2.5em;
+            margin-bottom: 20px;
+            text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
+        }
+        
+        #menu p {
+            font-size: 1.2em;
+            margin-bottom: 30px;
+            color: #ccc;
+        }
+        
+        .btn {
+            background: linear-gradient(45deg, #ff6b6b, #ee5a52);
+            color: white;
+            border: none;
+            padding: 15px 30px;
+            font-size: 1.2em;
+            border-radius: 25px;
+            cursor: pointer;
+            margin: 10px;
+            transition: all 0.3s ease;
+            box-shadow: 0 4px 15px rgba(255, 107, 107, 0.3);
+            touch-action: manipulation;
+        }
+        
+        .btn:hover, .btn:active {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 20px rgba(255, 107, 107, 0.4);
+        }
+        
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: white;
+            font-size: 1.2em;
+            z-index: 100;
+            text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.7);
+        }
+        
+        #gameOver {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0, 0, 0, 0.9);
+            padding: 40px;
+            border-radius: 20px;
+            text-align: center;
+            color: white;
+            backdrop-filter: blur(10px);
+            border: 2px solid rgba(255, 107, 107, 0.5);
+            z-index: 1000;
+            display: none;
+        }
+        
+        #gameOver h2 {
+            color: #ff6b6b;
+            font-size: 2em;
+            margin-bottom: 20px;
+        }
+        
+        #touchControls {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: none;
+            z-index: 100;
+        }
+        
+        .touchButton {
+            background: rgba(255, 255, 255, 0.2);
+            border: 2px solid rgba(255, 255, 255, 0.3);
+            border-radius: 50%;
+            width: 80px;
+            height: 80px;
+            margin: 10px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 2em;
+            touch-action: manipulation;
+            backdrop-filter: blur(10px);
+            user-select: none;
+        }
+        
+        .touchButton:active {
+            background: rgba(255, 255, 255, 0.4);
+            transform: scale(0.9);
+        }
+        
+        #speedButtons {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            display: none;
+            z-index: 100;
+        }
+        
+        .speedButton {
+            background: rgba(255, 107, 107, 0.3);
+            border: 2px solid rgba(255, 107, 107, 0.5);
+            border-radius: 15px;
+            width: 60px;
+            height: 60px;
+            margin: 5px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 1.5em;
+            touch-action: manipulation;
+            backdrop-filter: blur(10px);
+            user-select: none;
+        }
+        
+        .speedButton:active {
+            background: rgba(255, 107, 107, 0.6);
+            transform: scale(0.9);
+        }
+        
+        canvas {
+            display: block;
+        }
+        
+        #downloadLink {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: linear-gradient(45deg, #4CAF50, #45a049);
+            color: white;
+            padding: 10px 20px;
+            border-radius: 20px;
+            text-decoration: none;
+            font-weight: bold;
+            box-shadow: 0 4px 10px rgba(76, 175, 80, 0.3);
+            z-index: 1001;
+        }
+    </style>
+</head>
+<body id="artifacts-component-root-html">
+    <div id="gameContainer">
+        <div id="menu">
+            <h1>🏎️ COURSE 3D VS IA</h1>
+            <p>Battez l'IA et évitez les obstacles !</p>
+            <button class="btn" onclick="startGame()">🚀 Commencer</button>
+            <a id="downloadLink" href="#" onclick="downloadGame()">📱 Télécharger HTML5</a>
+        </div>
+        
+        <div id="gameOver">
+            <h2 id="gameOverTitle">💥 Game Over!</h2>
+            <p>Votre Score: <span id="finalScore">0</span></p>
+            <p>Score IA: <span id="aiScore">0</span></p>
+            <p>Meilleur Score: <span id="bestScore">0</span></p>
+            <button class="btn" onclick="restartGame()">🔄 Rejouer</button>
+            <button class="btn" onclick="showMenu()">🏠 Menu</button>
+        </div>
+        
+        <div id="hud">
+            <div>Vous: <span id="score">0</span></div>
+            <div>IA: <span id="aiScoreDisplay">0</span></div>
+            <div>Vitesse: <span id="speed">50</span> km/h</div>
+        </div>
+        
+        <div id="touchControls" style="display: block;">
+            <div class="touchButton" data-direction="left">←</div>
+            <div class="touchButton" data-direction="right">→</div>
+        </div>
+        
+        <div id="speedButtons" style="display: block;">
+            <div class="speedButton" data-speed="up">↑</div>
+            <div class="speedButton" data-speed="down">↓</div>
+        </div>
+    <canvas width="414" height="528" style="display: block; width: 414px; height: 528px;"></canvas></div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        let scene, camera, renderer, player, aiPlayer, obstacles = [], particles = [];
+        let gameState = 'menu';
+        let score = 0, aiScore = 0, speed = 0.1, baseSpeed = 0.1;
+        let keys = {}, touches = {};
+        let lastObstacleTime = 0;
+        let bestScore = parseInt(localStorage.getItem('bestScore')) || 0;
+        let aiTarget = 0, aiSpeed = 0.1;
+        
+        // Détection mobile
+        const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+        
+        function init() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setClearColor(0x87CEEB);
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            
+            document.getElementById('gameContainer').appendChild(renderer.domElement);
+            
+            // Éclairage
+            const ambientLight = new THREE.AmbientLight(0x404040, 0.6);
+            scene.add(ambientLight);
+            
+            const directionalLight = new THREE.DirectionalLight(0xffffff, 1);
+            directionalLight.position.set(0, 10, 5);
+            directionalLight.castShadow = true;
+            scene.add(directionalLight);
+            
+            createRoad();
+            createPlayer();
+            createAIPlayer();
+            createParticles();
+            
+            camera.position.set(0, 8, 12);
+            camera.lookAt(0, 0, 0);
+            
+            setupControls();
+            animate();
+            
+            document.getElementById('bestScore').textContent = bestScore;
+        }
+        
+        function setupControls() {
+            if (isMobile) {
+                document.getElementById('touchControls').style.display = 'block';
+                document.getElementById('speedButtons').style.display = 'block';
+                
+                // Touch controls
+                document.querySelectorAll('.touchButton').forEach(btn => {
+                    btn.addEventListener('touchstart', (e) => {
+                        e.preventDefault();
+                        touches[btn.dataset.direction] = true;
+                    });
+                    btn.addEventListener('touchend', (e) => {
+                        e.preventDefault();
+                        touches[btn.dataset.direction] = false;
+                    });
+                });
+                
+                document.querySelectorAll('.speedButton').forEach(btn => {
+                    btn.addEventListener('touchstart', (e) => {
+                        e.preventDefault();
+                        touches[btn.dataset.speed] = true;
+                    });
+                    btn.addEventListener('touchend', (e) => {
+                        e.preventDefault();
+                        touches[btn.dataset.speed] = false;
+                    });
+                });
+            } else {
+                document.addEventListener('keydown', onKeyDown);
+                document.addEventListener('keyup', onKeyUp);
+            }
+        }
+        
+        function createRoad() {
+            // Route principale
+            const roadGeometry = new THREE.PlaneGeometry(8, 100);
+            const roadMaterial = new THREE.MeshLambertMaterial({ color: 0x333333 });
+            const road = new THREE.Mesh(roadGeometry, roadMaterial);
+            road.rotation.x = -Math.PI / 2;
+            road.position.y = -0.5;
+            road.receiveShadow = true;
+            scene.add(road);
+            
+            // Séparateur central
+            for (let i = -50; i < 50; i += 5) {
+                const lineGeometry = new THREE.PlaneGeometry(0.2, 2);
+                const lineMaterial = new THREE.MeshLambertMaterial({ color: 0xffff00 });
+                const line = new THREE.Mesh(lineGeometry, lineMaterial);
+                line.rotation.x = -Math.PI / 2;
+                line.position.set(0, -0.49, i);
+                scene.add(line);
+            }
+            
+            // Bordures de route
+            [-4.5, 4.5].forEach(x => {
+                for (let i = -50; i < 50; i += 3) {
+                    const borderGeometry = new THREE.PlaneGeometry(0.1, 1);
+                    const borderMaterial = new THREE.MeshLambertMaterial({ color: 0xffffff });
+                    const border = new THREE.Mesh(borderGeometry, borderMaterial);
+                    border.rotation.x = -Math.PI / 2;
+                    border.position.set(x, -0.48, i);
+                    scene.add(border);
+                }
+            });
+        }
+        
+        function createPlayer() {
+            const geometry = new THREE.BoxGeometry(1, 0.5, 2);
+            const material = new THREE.MeshLambertMaterial({ color: 0xff4444 });
+            player = new THREE.Mesh(geometry, material);
+            player.position.set(-1.5, 0, 5);
+            player.castShadow = true;
+            scene.add(player);
+            
+            // Détails de la voiture
+            const windshieldGeometry = new THREE.BoxGeometry(0.8, 0.3, 0.8);
+            const windshieldMaterial = new THREE.MeshLambertMaterial({ color: 0x4444ff, transparent: true, opacity: 0.7 });
+            const windshield = new THREE.Mesh(windshieldGeometry, windshieldMaterial);
+            windshield.position.set(0, 0.4, -0.3);
+            player.add(windshield);
+        }
+        
+        function createAIPlayer() {
+            const geometry = new THREE.BoxGeometry(1, 0.5, 2);
+            const material = new THREE.MeshLambertMaterial({ color: 0x44ff44 });
+            aiPlayer = new THREE.Mesh(geometry, material);
+            aiPlayer.position.set(1.5, 0, 5);
+            aiPlayer.castShadow = true;
+            scene.add(aiPlayer);
+            
+            // Détails de la voiture IA
+            const windshieldGeometry = new THREE.BoxGeometry(0.8, 0.3, 0.8);
+            const windshieldMaterial = new THREE.MeshLambertMaterial({ color: 0xff4444, transparent: true, opacity: 0.7 });
+            const windshield = new THREE.Mesh(windshieldGeometry, windshieldMaterial);
+            windshield.position.set(0, 0.4, -0.3);
+            aiPlayer.add(windshield);
+        }
+        
+        function createObstacle() {
+            const types = ['cube', 'cone', 'sphere'];
+            const type = types[Math.floor(Math.random() * types.length)];
+            let geometry, material, obstacle;
+            
+            switch(type) {
+                case 'cube':
+                    geometry = new THREE.BoxGeometry(1, 1, 1);
+                    material = new THREE.MeshLambertMaterial({ color: Math.random() * 0xffffff });
+                    break;
+                case 'cone':
+                    geometry = new THREE.ConeGeometry(0.5, 1.5, 8);
+                    material = new THREE.MeshLambertMaterial({ color: 0xff8800 });
+                    break;
+                case 'sphere':
+                    geometry = new THREE.SphereGeometry(0.7, 8, 6);
+                    material = new THREE.MeshLambertMaterial({ color: 0x8800ff });
+                    break;
+            }
+            
+            obstacle = new THREE.Mesh(geometry, material);
+            obstacle.position.set(
+                (Math.random() - 0.5) * 6,
+                type === 'cone' ? 0.25 : 0.5,
+                -20
+            );
+            obstacle.castShadow = true;
+            scene.add(obstacle);
+            obstacles.push(obstacle);
+        }
+        
+        function createParticles() {
+            const particleGeometry = new THREE.BufferGeometry();
+            const particleCount = 30;
+            const positions = new Float32Array(particleCount * 3);
+            
+            for (let i = 0; i < particleCount; i++) {
+                positions[i * 3] = (Math.random() - 0.5) * 20;
+                positions[i * 3 + 1] = Math.random() * 10;
+                positions[i * 3 + 2] = (Math.random() - 0.5) * 50;
+            }
+            
+            particleGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            const particleMaterial = new THREE.PointsMaterial({
+                color: 0xffffff,
+                size: 0.1,
+                transparent: true,
+                opacity: 0.6
+            });
+            
+            const particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+            scene.add(particleSystem);
+            particles.push(particleSystem);
+        }
+        
+        function onKeyDown(event) {
+            keys[event.code] = true;
+            event.preventDefault();
+        }
+        
+        function onKeyUp(event) {
+            keys[event.code] = false;
+            event.preventDefault();
+        }
+        
+        function updatePlayer() {
+            const leftPressed = keys['ArrowLeft'] || touches['left'];
+            const rightPressed = keys['ArrowRight'] || touches['right'];
+            const upPressed = keys['ArrowUp'] || touches['up'];
+            const downPressed = keys['ArrowDown'] || touches['down'];
+            
+            if (leftPressed && player.position.x > -3.5) {
+                player.position.x -= 0.15;
+                player.rotation.z = Math.min(player.rotation.z + 0.05, 0.2);
+            }
+            if (rightPressed && player.position.x < -0.5) {
+                player.position.x += 0.15;
+                player.rotation.z = Math.max(player.rotation.z - 0.05, -0.2);
+            }
+            if (upPressed) {
+                speed = Math.min(speed + 0.005, 0.3);
+            }
+            if (downPressed) {
+                speed = Math.max(speed - 0.005, 0.05);
+            }
+            
+            if (!leftPressed && !rightPressed) {
+                player.rotation.z *= 0.9;
+            }
+        }
+        
+        function updateAI() {
+            // IA évite les obstacles
+            let nearestObstacle = null;
+            let nearestDistance = Infinity;
+            
+            obstacles.forEach(obstacle => {
+                if (obstacle.position.z > aiPlayer.position.z - 5 && obstacle.position.z < aiPlayer.position.z + 2) {
+                    const distance = Math.abs(obstacle.position.x - aiPlayer.position.x);
+                    if (distance < nearestDistance) {
+                        nearestDistance = distance;
+                        nearestObstacle = obstacle;
+                    }
+                }
+            });
+            
+            if (nearestObstacle && nearestDistance < 2) {
+                // Éviter l'obstacle
+                if (nearestObstacle.position.x > aiPlayer.position.x) {
+                    aiTarget = Math.max(aiPlayer.position.x - 1, 0.5);
+                } else {
+                    aiTarget = Math.min(aiPlayer.position.x + 1, 3.5);
+                }
+            } else {
+                // Mouvement aléatoire
+                if (Math.random() < 0.01) {
+                    aiTarget = 0.5 + Math.random() * 3;
+                }
+            }
+            
+            // Mouvement fluide vers la cible
+            const diff = aiTarget - aiPlayer.position.x;
+            if (Math.abs(diff) > 0.1) {
+                aiPlayer.position.x += diff * 0.1;
+                aiPlayer.rotation.z = diff * 0.3;
+            } else {
+                aiPlayer.rotation.z *= 0.9;
+            }
+            
+            // L'IA suit la vitesse du joueur avec un petit décalage
+            aiSpeed = speed * (0.9 + Math.random() * 0.2);
+        }
+        
+        function updateObstacles() {
+            for (let i = obstacles.length - 1; i >= 0; i--) {
+                obstacles[i].position.z += speed;
+                obstacles[i].rotation.y += 0.02;
+                
+                if (obstacles[i].position.z > 10) {
+                    scene.remove(obstacles[i]);
+                    obstacles.splice(i, 1);
+                    score += 10;
+                    
+                    // L'IA marque aussi des points
+                    if (Math.random() > 0.3) {
+                        aiScore += 10;
+                    }
+                    continue;
+                }
+                
+                // Collision joueur
+                const playerDistance = player.position.distanceTo(obstacles[i].position);
+                if (playerDistance < 1.2) {
+                    gameOver('player');
+                    return;
+                }
+                
+                // Collision IA
+                const aiDistance = aiPlayer.position.distanceTo(obstacles[i].position);
+                if (aiDistance < 1.2) {
+                    gameOver('ai');
+                    return;
+                }
+            }
+            
+            if (Date.now() - lastObstacleTime > 1500 - (score * 1.5)) {
+                createObstacle();
+                lastObstacleTime = Date.now();
+            }
+        }
+        
+        function updateParticles() {
+            particles.forEach(particleSystem => {
+                const positions = particleSystem.geometry.attributes.position.array;
+                for (let i = 0; i < positions.length; i += 3) {
+                    positions[i + 2] += speed * 2;
+                    if (positions[i + 2] > 25) {
+                        positions[i + 2] = -25;
+                    }
+                }
+                particleSystem.geometry.attributes.position.needsUpdate = true;
+            });
+        }
+        
+        function gameLoop() {
+            if (gameState !== 'playing') return;
+            
+            updatePlayer();
+            updateAI();
+            updateObstacles();
+            updateParticles();
+            
+            speed = baseSpeed + (score * 0.001);
+            
+            document.getElementById('score').textContent = score;
+            document.getElementById('aiScoreDisplay').textContent = aiScore;
+            document.getElementById('speed').textContent = Math.round(speed * 500);
+        }
+        
+        function animate() {
+            requestAnimationFrame(animate);
+            gameLoop();
+            renderer.render(scene, camera);
+        }
+        
+        function startGame() {
+            gameState = 'playing';
+            score = 0;
+            aiScore = 0;
+            speed = baseSpeed;
+            
+            player.position.set(-1.5, 0, 5);
+            aiPlayer.position.set(1.5, 0, 5);
+            player.rotation.z = 0;
+            aiPlayer.rotation.z = 0;
+            aiTarget = 1.5;
+            
+            obstacles.forEach(obstacle => scene.remove(obstacle));
+            obstacles = [];
+            
+            lastObstacleTime = Date.now();
+            
+            document.getElementById('menu').style.display = 'none';
+            document.getElementById('gameOver').style.display = 'none';
+            
+            if (isMobile) {
+                document.getElementById('touchControls').style.display = 'block';
+                document.getElementById('speedButtons').style.display = 'block';
+            }
+        }
+        
+        function gameOver(loser) {
+            gameState = 'gameOver';
+            
+            let title = '';
+            if (loser === 'player') {
+                title = '💥 Vous avez perdu !';
+            } else if (loser === 'ai') {
+                title = '🏆 L\'IA a perdu ! Vous gagnez !';
+            }
+            
+            const finalScore = Math.max(score, aiScore);
+            if (finalScore > bestScore) {
+                bestScore = finalScore;
+                localStorage.setItem('bestScore', bestScore);
+            }
+            
+            document.getElementById('gameOverTitle').textContent = title;
+            document.getElementById('finalScore').textContent = score;
+            document.getElementById('aiScore').textContent = aiScore;
+            document.getElementById('bestScore').textContent = bestScore;
+            document.getElementById('gameOver').style.display = 'block';
+            
+            document.getElementById('touchControls').style.display = 'none';
+            document.getElementById('speedButtons').style.display = 'none';
+        }
+        
+        function restartGame() {
+            startGame();
+        }
+        
+        function showMenu() {
+            gameState = 'menu';
+            document.getElementById('menu').style.display = 'block';
+            document.getElementById('gameOver').style.display = 'none';
+            document.getElementById('touchControls').style.display = 'none';
+            document.getElementById('speedButtons').style.display = 'none';
+        }
+        
+        function downloadGame() {
+            const htmlContent = document.documentElement.outerHTML;
+            const blob = new Blob([htmlContent], { type: 'text/html' });
+            const url = URL.createObjectURL(blob);
+            
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'course3d-mobile-vs-ia.html';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }
+        
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+        
+        // Empêcher le zoom sur mobile
+        document.addEventListener('touchmove', (e) => {
+            if (e.touches.length > 1) {
+                e.preventDefault();
+            }
+        }, { passive: false });
+        
+        init();
+    </script>
+
+</body></html>
